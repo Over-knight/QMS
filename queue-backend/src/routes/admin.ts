@@ -1,47 +1,43 @@
 import { Router } from 'express';
 import { protect, authorize } from '../middleware/auth.middleware';
 import {
-  createDepartment,
-  getDepartments,
-  createService,
-  getServices,
+  listDepartments,
+  listSessions,
   createSession,
-  getAdminSessions,
+  getSessionById,
+  updateSessionState,
+  deleteSession,
   getSessionQueue,
   callNext,
-  markServing,
-  markNoShow,
-  completeEntry,
-  closeSession,
-  getSessionAnalytics,
+  markCurrentDone,
+  skipStudent,
+  setEntryPriorityHandler,
+  createAdminUser,
 } from '../controller/admin.controller';
 
 const router = Router();
 
-// All admin routes: must be authenticated + Admin role
-router.use(protect, authorize('Admin'));
+// All admin routes require auth + admin roles
+router.use(protect, authorize('dept_admin', 'lecturer', 'superadmin'));
 
-// Departments
-router.post('/departments', createDepartment);
-router.get('/departments', getDepartments);
+// Departments (admin-scoped list)
+router.get('/departments', listDepartments);
 
-// Services
-router.post('/services', createService);
-router.get('/services', getServices);
-
-// Sessions
+// Sessions CRUD
+router.get('/sessions', listSessions);
 router.post('/sessions', createSession);
-router.get('/sessions', getAdminSessions);
+router.get('/sessions/:id', getSessionById);
+router.patch('/sessions/:id/state', updateSessionState);
+router.delete('/sessions/:id', deleteSession);
 
 // Queue management
-router.get('/sessions/:sessionId/queue', getSessionQueue);
-router.post('/sessions/:sessionId/call-next', callNext);
-router.patch('/entries/:entryId/serve', markServing);
-router.patch('/entries/:entryId/complete', completeEntry);
-router.patch('/entries/:entryId/no-show', markNoShow);
-router.patch('/sessions/:sessionId/close', closeSession);
+router.get('/sessions/:id/queue', getSessionQueue);
+router.post('/sessions/:id/queue/next', callNext);
+router.post('/sessions/:id/queue/complete', markCurrentDone);
+router.post('/sessions/:id/queue/skip', skipStudent);
+router.patch('/sessions/:id/queue/entries/:entryId/priority', setEntryPriorityHandler);
 
-// Analytics
-router.get('/sessions/:sessionId/analytics', getSessionAnalytics);
+// User management (superadmin only)
+router.post('/users', authorize('superadmin'), createAdminUser);
 
 export default router;

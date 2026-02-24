@@ -1,63 +1,60 @@
 import cron from 'node-cron';
-import { Server } from 'socket.io';
 import QueueEntry from '../models/QueueEntry';
 import Session from '../models/Session';
-import { calcDynamicAvgServiceTime } from '../utils/avgServiceTime';
+import Notification from '../models/Notification';
+import * as socketService from '../services/socket.service';
 
 /**
  * Start background cron jobs.
  *
- * Runs every minute and checks all open sessions.
- * For students who are ≤ 3 positions away from being called,
- * emit a Socket.io "reminder" event so the frontend can show
- * a heads-up notification ("You're almost up — head to the counter!").
+ * Runs every minute and checks all ACTIVE sessions.
+ * For students ≤ 3 positions away from being served,
+ * emits a socket "your_turn_soon" event and creates a
+ * Notification record.
  */
-export const startCronJobs = (io: Server): void => {
+export const startCronJobs = (): void => {
   // ─── Reminder job: runs every minute ───────────────────
   cron.schedule('* * * * *', async () => {
     try {
-      const openSessions = await Session.find({ status: 'Open' }).select('_id service');
+      const activeSessions = await Session.find({ state: 'ACTIVE' }).select('_id slot_duration current_serving');
 
-      for (const session of openSessions) {
+      for (const session of activeSessions) {
         const sessionId = String(session._id);
+        const currentServing = session.current_serving ?? 0;
 
-        // Find the lowest position currently Waiting (next to be called)
-        const nextWaiting = await QueueEntry.findOne({
-          session: sessionId,
-          status: 'Waiting',
-          waitlist: false,
-        })
-          .sort({ position: 1 })
-          .select('position');
-
-        if (!nextWaiting) continue;
-
-        const basePos = nextWaiting.position;
-        const avgTime = await calcDynamicAvgServiceTime(String(session.service));
-
-        // Find students within 3 positions of being called and still Waiting
+        // Find waiting entries within 3 positions of current serving
         const nearbyEntries = await QueueEntry.find({
-          session: sessionId,
-          status: 'Waiting',
-          waitlist: false,
-          position: { $gte: basePos, $lte: basePos + 2 },
-        }).select('_id user position');
+          session_id: sessionId,
+          status: 'waiting',
+          queue_number: { $gt: currentServing, $lte: currentServing + 3 },
+          reminder_sent: false,
+        }).select('_id student_id queue_number');
 
         for (const entry of nearbyEntries) {
-          const positionsAway = entry.position - basePos;
-          const estMinutes = positionsAway * avgTime;
+          const positionsAway = entry.queue_number - currentServing;
+          const estMinutes = positionsAway * (session.slot_duration ?? 15);
 
-          // Emit a personal reminder to the user's socket room
-          io.to(`user:${entry.user}`).emit('queueReminder', {
-            sessionId,
-            entryId: entry._id,
-            positionsAway,
-            estWaitMinutes: Math.round(estMinutes),
-            message:
-              positionsAway === 0
-                ? "You're next! Please head to the counter."
-                : `You're ${positionsAway} away — approximately ${Math.round(estMinutes)} min.`,
+          const message =
+            positionsAway <= 1
+              ? "You're next! Please head to the counter."
+              : `You're ${positionsAway} away — approximately ${Math.round(estMinutes)} min.`;
+
+          // Emit socket event
+          socketService.yourTurnSoon(sessionId, String(entry.student_id), {
+            positionsAhead: positionsAway,
+            estimatedMinutes: Math.round(estMinutes),
           });
+
+          // Create notification record
+          await Notification.create({
+            student_id: entry.student_id,
+            entry_id: entry._id,
+            message,
+            type: 'reminder',
+          });
+
+          // Mark as reminded so we don't send again
+          await QueueEntry.findByIdAndUpdate(entry._id, { reminder_sent: true });
         }
       }
     } catch (error) {

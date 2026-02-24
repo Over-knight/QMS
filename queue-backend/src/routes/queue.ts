@@ -1,24 +1,29 @@
 import { Router } from 'express';
 import { protect } from '../middleware/auth.middleware';
 import {
-  getSessions,
-  getSessionById,
-  joinSession,
-  getPosition,
-  leaveSession,
-  getMyEntries,
+  listSessionsForStudent,
+  getMyQueueEntries,
+  getSessionByIdForStudent,
+  joinQueue,
+  getQueueState,
+  getMyEntry,
+  cancelEntry,
 } from '../controller/queue.controller';
 
 const router = Router();
 
-// All queue routes require authentication
+// All student session routes require authentication
 router.use(protect);
 
-router.get('/sessions', getSessions);
-router.get('/sessions/:sessionId', getSessionById);
-router.post('/join/:sessionId', joinSession);
-router.get('/position/:sessionId', getPosition);
-router.delete('/leave/:sessionId', leaveSession);
-router.get('/my-entries', getMyEntries);
+// Session browsing
+router.get('/', listSessionsForStudent);
+router.get('/my-entries', getMyQueueEntries);
+router.get('/:id', getSessionByIdForStudent);
+
+// Queue actions (nested under session)
+router.post('/:sessionId/queue/join', joinQueue);
+router.get('/:sessionId/queue', getQueueState);
+router.get('/:sessionId/queue/my-entry', getMyEntry);
+router.delete('/:sessionId/queue/cancel', cancelEntry);
 
 export default router;

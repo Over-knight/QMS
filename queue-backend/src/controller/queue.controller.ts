@@ -2,232 +2,367 @@ import { Response } from 'express';
 import { AuthRequest } from '../middleware/auth.middleware';
 import Session from '../models/Session';
 import QueueEntry from '../models/QueueEntry';
-import Service from '../models/Service';
-import { calcDynamicAvgServiceTime } from '../utils/avgServiceTime';
+import NoShowWaitlist from '../models/NoShowWaitlist';
+import { joinQueue as joinQueueService, promoteFromWaitlist, compactQueue } from '../services/queue.service';
+import * as socketService from '../services/socket.service';
 
-// ─── Browse open sessions (supports ?department=<id> filter) ─
-export const getSessions = async (req: AuthRequest, res: Response): Promise<void> => {
+/**
+ * Ensure session exists, is OPEN or ACTIVE, and student has access.
+ */
+async function getSessionForStudent(sessionId: string, user: any) {
+  const session = await Session.findById(sessionId).populate('department');
+  if (!session) return { session: null, error: 'Session not found' };
+  if (session.state !== 'OPEN' && session.state !== 'ACTIVE') {
+    return { session: null, error: 'Session is not open for joining' };
+  }
+  if (session.visibility === 'RESTRICTED') {
+    const deptName = (session as any).department?.name;
+    if (deptName !== user.department && deptName !== user.faculty) {
+      return { session: null, error: 'You do not have access to this session' };
+    }
+  }
+  return { session, error: null };
+}
+
+// ─── GET /sessions — student: list OPEN/ACTIVE sessions ─
+export const listSessionsForStudent = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    // Build a filter for sessions that are open
-    const filter: any = { status: 'Open' };
-
-    let sessions = await Session.find(filter)
-      .populate({ path: 'service', populate: { path: 'department' } })
-      .sort({ startTime: 1 });
-
-    // If ?department=<id> is provided, filter after population
-    const { department } = req.query;
-    if (department) {
-      sessions = sessions.filter((s: any) => {
-        const dept = s.service?.department;
-        return dept && String(dept._id) === String(department);
-      });
+    const user = req.user!;
+    if (user.role !== 'student') {
+      res.status(403).json({ status: 'error', message: 'Students only' });
+      return;
     }
 
-    const result = await Promise.all(
-      sessions.map(async (s) => {
-        const count = await QueueEntry.countDocuments({
-          session: s._id,
-          waitlist: false,
-        });
-        return { ...s.toObject(), currentCount: count };
+    const sessions = await Session.find({
+      state: { $in: ['OPEN', 'ACTIVE'] },
+    })
+      .populate('department')
+      .sort({ date: 1, start_time: 1 });
+
+    // Filter RESTRICTED sessions: student must match dept/faculty
+    const filtered = sessions.filter((s: any) => {
+      if (s.visibility === 'OPEN') return true;
+      const deptName = s.department?.name;
+      return deptName === user.department || deptName === user.faculty;
+    });
+
+    res.json({ status: 'success', data: { sessions: filtered } });
+  } catch (error: any) {
+    res.status(500).json({ status: 'error', message: error.message });
+  }
+};
+
+// ─── GET /sessions/my-entries — student queue entries + waitlists ─
+export const getMyQueueEntries = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const user = req.user!;
+    if (user.role !== 'student') {
+      res.status(403).json({ status: 'error', message: 'Students only' });
+      return;
+    }
+
+    const entries = await QueueEntry.find({ student_id: user._id })
+      .populate({
+        path: 'session_id',
+        populate: { path: 'department' },
+        model: 'Session',
       })
-    );
+      .sort({ joined_at: -1 });
 
-    res.json(result);
-  } catch (error: any) {
-    res.status(500).json({ message: error.message });
-  }
-};
-
-// ─── Get single session detail ───────────────────────────
-export const getSessionById = async (req: AuthRequest, res: Response): Promise<void> => {
-  try {
-    const session = await Session.findById(req.params.sessionId)
-      .populate({ path: 'service', populate: { path: 'department' } });
-
-    if (!session) {
-      res.status(404).json({ message: 'Session not found' });
-      return;
-    }
-
-    const currentCount = await QueueEntry.countDocuments({
-      session: session._id,
-      waitlist: false,
+    // Map to include session as nested object
+    const mappedEntries = entries.map((e: any) => {
+      const obj = e.toObject();
+      obj.session = obj.session_id;
+      delete obj.session_id;
+      return obj;
     });
 
-    const waitingCount = await QueueEntry.countDocuments({
-      session: session._id,
-      status: { $in: ['Waiting', 'Called'] },
-    });
-
-    // Dynamic average from last 5 completed sessions of this service
-    const avgTime = await calcDynamicAvgServiceTime(String(session.service));
-
-    res.json({
-      ...session.toObject(),
-      currentCount,
-      slotsLeft: Math.max(0, session.capacity - currentCount),
-      waitingCount,
-      estWaitMinutes: waitingCount * avgTime,
-    });
-  } catch (error: any) {
-    res.status(500).json({ message: error.message });
-  }
-};
-
-// ─── Join a session queue ────────────────────────────────
-export const joinSession = async (req: AuthRequest, res: Response): Promise<void> => {
-  try {
-    const { sessionId } = req.params;
-    const userId = req.user!._id;
-
-    // 1. Validate session
-    const session = await Session.findById(sessionId);
-    if (!session || session.status !== 'Open') {
-      res.status(400).json({ message: 'Session not available' });
-      return;
-    }
-
-    // 2. Check if user already joined
-    const existing = await QueueEntry.findOne({ session: sessionId, user: userId });
-    if (existing) {
-      res.status(400).json({ message: 'You already joined this session', entry: existing });
-      return;
-    }
-
-    // 3. Count current non-waitlist entries
-    const currentCount = await QueueEntry.countDocuments({
-      session: sessionId,
-      waitlist: false,
-    });
-
-    const isFull = currentCount >= session.capacity;
-    const position = isFull
-      ? await QueueEntry.countDocuments({ session: sessionId }) + 1
-      : currentCount + 1;
-
-    // 4. Create entry
-    const entry = await QueueEntry.create({
-      session: sessionId,
-      user: userId,
-      position,
-      waitlist: isFull,
-      status: 'Waiting',
-    });
-
-    // 5. Estimate wait time (dynamic from last 5 sessions)
-    const avgTime = await calcDynamicAvgServiceTime(String(session.service));
-    const peopleAhead = position - 1;
-    const estWaitMinutes = peopleAhead * avgTime;
-
-    // 6. Broadcast to admin dashboard so new entry appears instantly
-    const io = req.app.get('io');
-    if (io) {
-      io.to(`session:${sessionId}`).emit('studentJoined', {
-        entryId: entry._id,
-        userId: entry.user,
-        position,
-        waitlist: isFull,
-      });
-    }
-
-    res.status(201).json({
-      entry,
-      waitlist: isFull,
-      position,
-      estWaitMinutes,
-      message: isFull
-        ? 'Session full — you have been added to the waitlist'
-        : `You are #${position} in the queue`,
-    });
-  } catch (error: any) {
-    if (error.code === 11000) {
-      res.status(400).json({ message: 'You already joined this session' });
-      return;
-    }
-    res.status(500).json({ message: error.message });
-  }
-};
-
-// ─── Get my position & wait time for a session ──────────
-export const getPosition = async (req: AuthRequest, res: Response): Promise<void> => {
-  try {
-    const { sessionId } = req.params;
-    const userId = req.user!._id;
-
-    const entry = await QueueEntry.findOne({ session: sessionId, user: userId });
-    if (!entry) {
-      res.status(404).json({ message: 'You are not in this queue' });
-      return;
-    }
-
-    const ahead = await QueueEntry.countDocuments({
-      session: sessionId,
-      position: { $lt: entry.position },
-      status: { $in: ['Waiting', 'Called'] },
-    });
-
-    const session = await Session.findById(sessionId);
-    const avgTime = session
-      ? await calcDynamicAvgServiceTime(String(session.service))
-      : 10;
-
-    res.json({
-      position: entry.position,
-      status: entry.status,
-      waitlist: entry.waitlist,
-      peopleAhead: ahead,
-      estWaitMinutes: ahead * avgTime,
-    });
-  } catch (error: any) {
-    res.status(500).json({ message: error.message });
-  }
-};
-
-// ─── Leave / cancel my queue entry ──────────────────────
-export const leaveSession = async (req: AuthRequest, res: Response): Promise<void> => {
-  try {
-    const { sessionId } = req.params;
-    const userId = req.user!._id;
-
-    const entry = await QueueEntry.findOneAndDelete({ session: sessionId, user: userId });
-    if (!entry) {
-      res.status(404).json({ message: 'You are not in this queue' });
-      return;
-    }
-
-    // Broadcast to admin dashboard
-    const io = req.app.get('io');
-    if (io) {
-      io.to(`session:${sessionId}`).emit('studentLeft', {
-        entryId: entry._id,
-        userId: entry.user,
-        position: entry.position,
-      });
-    }
-
-    res.json({ message: 'You have left the queue' });
-  } catch (error: any) {
-    res.status(500).json({ message: error.message });
-  }
-};
-
-// ─── My active queue entries ────────────────────────────
-export const getMyEntries = async (req: AuthRequest, res: Response): Promise<void> => {
-  try {
-    const entries = await QueueEntry.find({
-      user: req.user!._id,
-      status: { $in: ['Waiting', 'Called', 'Serving'] },
+    const waitlistRows = await NoShowWaitlist.find({
+      student_id: user._id,
+      status: 'waiting',
     })
       .populate({
-        path: 'session',
-        populate: { path: 'service', populate: { path: 'department' } },
+        path: 'session_id',
+        populate: { path: 'department' },
+        model: 'Session',
       })
-      .sort({ createdAt: -1 });
+      .sort({ joined_at: 1 });
 
-    res.json(entries);
+    const waitlists: any[] = [];
+    for (const row of waitlistRows) {
+      const position = await NoShowWaitlist.countDocuments({
+        session_id: row.session_id,
+        status: 'waiting',
+        joined_at: { $lte: row.joined_at },
+      });
+      const rowObj = row.toObject();
+      waitlists.push({
+        sessionId: String(rowObj.session_id?._id || rowObj.session_id),
+        session: rowObj.session_id,
+        position,
+      });
+    }
+
+    res.json({ status: 'success', data: { entries: mappedEntries, waitlists } });
   } catch (error: any) {
-    res.status(500).json({ message: error.message });
+    res.status(500).json({ status: 'error', message: error.message });
+  }
+};
+
+// ─── GET /sessions/:id — student: session details ─
+export const getSessionByIdForStudent = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const user = req.user!;
+    if (user.role !== 'student') {
+      res.status(403).json({ status: 'error', message: 'Students only' });
+      return;
+    }
+    const id = req.params.id as string;
+    const session = await Session.findById(id).populate('department');
+    if (!session) {
+      res.status(404).json({ status: 'error', message: 'Session not found' });
+      return;
+    }
+    if (session.state !== 'OPEN' && session.state !== 'ACTIVE') {
+      res.status(404).json({ status: 'error', message: 'Session not found or not open' });
+      return;
+    }
+    if (session.visibility === 'RESTRICTED') {
+      const deptName = (session as any).department?.name;
+      if (deptName !== user.department && deptName !== user.faculty) {
+        res.status(403).json({ status: 'error', message: 'You do not have access to this session' });
+        return;
+      }
+    }
+    res.json({ status: 'success', data: { session } });
+  } catch (error: any) {
+    res.status(500).json({ status: 'error', message: error.message });
+  }
+};
+
+// ─── POST /sessions/:sessionId/queue/join — student joins queue ─
+export const joinQueue = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const user = req.user!;
+    if (user.role !== 'student') {
+      res.status(403).json({ status: 'error', message: 'Students only' });
+      return;
+    }
+    const sessionId = req.params.sessionId as string;
+    const { priority_level: priorityLevel } = req.body;
+
+    const { session, error } = await getSessionForStudent(sessionId, user);
+    if (error || !session) {
+      res.status(error === 'Session not found' ? 404 : 403).json({ status: 'error', message: error });
+      return;
+    }
+
+    const result = await joinQueueService(sessionId, String(user._id), priorityLevel || 'routine');
+
+    if (result.type === 'slot') {
+      const waitingCount = await QueueEntry.countDocuments({ session_id: sessionId, status: 'waiting' });
+      socketService.queueUpdate(sessionId, {
+        currentServing: session.current_serving ?? 0,
+        totalWaiting: waitingCount,
+        estimatedWaitMinutes: waitingCount * (session.slot_duration ?? 15),
+      });
+
+      res.status(201).json({
+        status: 'success',
+        data: {
+          type: 'slot',
+          entry: result.entry,
+          message: `You are in the queue. Queue number: ${result.entry.queue_number}.`,
+        },
+      });
+    } else {
+      res.status(201).json({
+        status: 'success',
+        data: {
+          type: 'waitlist',
+          position: result.position,
+          message: `Session is full. You are on the waitlist at position ${result.position}.`,
+        },
+      });
+    }
+  } catch (err: any) {
+    if (err.message === 'Session not found') {
+      res.status(404).json({ status: 'error', message: 'Session not found.' });
+      return;
+    }
+    if (err.message?.includes('already in this queue') || err.message?.includes('already on the waitlist')) {
+      res.status(400).json({ status: 'error', message: err.message });
+      return;
+    }
+    res.status(500).json({ status: 'error', message: "We couldn't add you to the queue. Please try again." });
+  }
+};
+
+// ─── GET /sessions/:sessionId/queue — queue state (position, estimated wait) ─
+export const getQueueState = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const user = req.user!;
+    const sessionId = req.params.sessionId as string;
+    const { session, error } = await getSessionForStudent(sessionId, user);
+    if (error || !session) {
+      res.status(error === 'Session not found' ? 404 : 403).json({ status: 'error', message: error });
+      return;
+    }
+
+    const myEntry = await QueueEntry.findOne({
+      session_id: sessionId,
+      student_id: user._id,
+      status: { $nin: ['cancelled', 'no_show'] },
+    });
+
+    const currentServing = session.current_serving ?? 0;
+    const waitingCount = await QueueEntry.countDocuments({ session_id: sessionId, status: 'waiting' });
+    const slotDuration = session.slot_duration;
+
+    let position: number | null = null;
+    let estimatedWaitMinutes: number | null = null;
+    if (myEntry) {
+      position = myEntry.queue_number - currentServing;
+      if (position > 0) estimatedWaitMinutes = position * slotDuration;
+    }
+
+    res.json({
+      status: 'success',
+      data: {
+        currentServing,
+        totalWaiting: waitingCount,
+        position: position ?? null,
+        estimatedWaitMinutes: estimatedWaitMinutes ?? null,
+        slotDuration,
+      },
+    });
+  } catch (error: any) {
+    res.status(500).json({ status: 'error', message: error.message });
+  }
+};
+
+// ─── GET /sessions/:sessionId/queue/my-entry — student's own entry or waitlist ─
+export const getMyEntry = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const user = req.user!;
+    const sessionId = req.params.sessionId as string;
+    const { session, error } = await getSessionForStudent(sessionId, user);
+    if (error || !session) {
+      res.status(error === 'Session not found' ? 404 : 403).json({ status: 'error', message: error });
+      return;
+    }
+
+    const entry = await QueueEntry.findOne({
+      session_id: sessionId,
+      student_id: user._id,
+      status: { $nin: ['cancelled', 'no_show'] },
+    });
+
+    const waitlistEntry = await NoShowWaitlist.findOne({
+      session_id: sessionId,
+      student_id: user._id,
+      status: 'waiting',
+    });
+
+    if (entry) {
+      const positionAhead = await QueueEntry.countDocuments({
+        session_id: sessionId,
+        status: 'waiting',
+        queue_number: { $lt: entry.queue_number },
+      });
+      res.json({
+        status: 'success',
+        data: {
+          type: 'slot',
+          entry: {
+            id: String(entry._id),
+            queue_number: entry.queue_number,
+            assigned_time: entry.assigned_time,
+            status: entry.status,
+            positionAhead,
+          },
+        },
+      });
+      return;
+    }
+
+    if (waitlistEntry) {
+      const position = await NoShowWaitlist.countDocuments({
+        session_id: sessionId,
+        status: 'waiting',
+        joined_at: { $lte: waitlistEntry.joined_at },
+      });
+      res.json({
+        status: 'success',
+        data: { type: 'waitlist', position, joined_at: waitlistEntry.joined_at },
+      });
+      return;
+    }
+
+    res.json({ status: 'success', data: { type: null, entry: null } });
+  } catch (error: any) {
+    res.status(500).json({ status: 'error', message: error.message });
+  }
+};
+
+// ─── DELETE /sessions/:sessionId/queue/cancel — student cancels ─
+export const cancelEntry = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const user = req.user!;
+    const sessionId = req.params.sessionId as string;
+    const { session, error } = await getSessionForStudent(sessionId, user);
+    if (error || !session) {
+      res.status(error === 'Session not found' ? 404 : 403).json({ status: 'error', message: error });
+      return;
+    }
+
+    // Check waitlist first
+    const waitlistEntry = await NoShowWaitlist.findOne({
+      session_id: sessionId,
+      student_id: user._id,
+      status: 'waiting',
+    });
+    if (waitlistEntry) {
+      await NoShowWaitlist.findByIdAndUpdate(waitlistEntry._id, { status: 'expired' });
+      res.json({ status: 'success', data: { message: 'Removed from waitlist' } });
+      return;
+    }
+
+    // Check queue entry
+    const entry = await QueueEntry.findOne({
+      session_id: sessionId,
+      student_id: user._id,
+      status: { $in: ['waiting', 'serving'] },
+    });
+    if (!entry) {
+      res.status(404).json({ status: 'error', message: 'No queue or waitlist entry to cancel' });
+      return;
+    }
+
+    await QueueEntry.findByIdAndUpdate(entry._id, { status: 'cancelled' });
+    await Session.findByIdAndUpdate(sessionId, { $inc: { total_enrolled: -1 } });
+
+    await compactQueue(sessionId);
+
+    // Promote from waitlist if possible
+    const promoted = await promoteFromWaitlist(sessionId);
+    if (promoted) {
+      socketService.slotAssigned(promoted.student_id, {
+        queueNumber: promoted.entry.queue_number,
+        assignedTime: promoted.entry.assigned_time.toISOString(),
+      });
+    }
+
+    const updatedSession = await Session.findById(sessionId).select('current_serving slot_duration');
+    const waitingCount = await QueueEntry.countDocuments({ session_id: sessionId, status: 'waiting' });
+    socketService.queueUpdate(sessionId, {
+      currentServing: updatedSession?.current_serving ?? 0,
+      totalWaiting: waitingCount,
+      estimatedWaitMinutes: waitingCount * (updatedSession?.slot_duration ?? 15),
+    });
+
+    res.json({ status: 'success', data: { message: 'Entry cancelled' } });
+  } catch (error: any) {
+    res.status(500).json({ status: 'error', message: error.message });
   }
 };
